@@ -215,3 +215,50 @@ def test_ask_returns_502_when_openrouter_fails() -> None:
         assert "Rate limit exceeded" in res.json()["detail"]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_ask_filters_chunks_below_min_score() -> None:
+    chunks = [
+        RetrievedChunk(file_path="good.py", start_line=1, end_line=10, text="def real(): pass", score=0.45),
+        RetrievedChunk(file_path="noise.py", start_line=1, end_line=10, text="unrelated", score=0.10),
+    ]
+    fake_llm = _FakeLLMClient("Found in `good.py:1-10`.")
+    app.dependency_overrides[get_indexer] = lambda: _StubIndexer(search_results=chunks)
+    app.dependency_overrides[get_llm_client] = lambda: fake_llm
+
+    try:
+        client = TestClient(app)
+        res = client.post(
+            "/ask",
+            json={"repo_url": "https://github.com/octocat/hello-world", "question": "Where is real?"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert len(body["sources"]) == 1
+        assert body["sources"][0]["file_path"] == "good.py"
+        assert len(fake_llm.calls[0][1]) == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_ask_skips_llm_when_all_chunks_below_min_score() -> None:
+    chunks = [
+        RetrievedChunk(file_path="noise.py", start_line=1, end_line=10, text="unrelated", score=0.12),
+    ]
+    fake_llm = _FakeLLMClient("should not be called")
+    app.dependency_overrides[get_indexer] = lambda: _StubIndexer(search_results=chunks)
+    app.dependency_overrides[get_llm_client] = lambda: fake_llm
+
+    try:
+        client = TestClient(app)
+        res = client.post(
+            "/ask",
+            json={"repo_url": "https://github.com/octocat/hello-world", "question": "Unrelated?"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert "could not find the answer" in body["answer"].lower()
+        assert body["sources"] == []
+        assert fake_llm.calls == []
+    finally:
+        app.dependency_overrides.clear()

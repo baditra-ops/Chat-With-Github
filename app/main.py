@@ -197,6 +197,12 @@ def ask_repository(
             detail=str(exc),
         ) from exc
 
+    if settings.ask_min_score > 0:
+        chunks = [
+            c for c in chunks
+            if c.score is None or c.score >= settings.ask_min_score
+        ]
+
     if not chunks:
         return AskResponse(
             repo=f"{parsed.owner}/{parsed.repo}",
