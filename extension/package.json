@@ -51,7 +51,7 @@
       "properties": {
         "chatWithGithub.backendUrl": {
           "type": "string",
-          "default": "http://127.0.0.1:8000",
+          "default": "https://chat-with-github-api.onrender.com",
           "description": "Base URL of the FastAPI indexing and Q&A backend."
         }
       }
