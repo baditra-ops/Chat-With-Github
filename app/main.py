@@ -1,0 +1,120 @@
+"""FastAPI application exposing the repository indexing endpoint."""
+
+from __future__ import annotations
+
+from fastapi import Depends, FastAPI, HTTPException, status
+from pydantic import BaseModel
+
+from app.chunker import chunk_files
+from app.config import Settings, get_settings
+from app.pinecone_client import PineconeConfigError, PineconeIndexer
+from app.repo_loader import (
+    RepoCloneError,
+    RepoTooLargeError,
+    load_repo_files,
+    safe_temp_dir,
+    shallow_clone_repo,
+)
+from app.validators import InvalidGitHubURLError, parse_github_repo_url
+
+app = FastAPI(
+    title="Chat with GitHub Repo — Indexer",
+    version="0.1.0",
+    description="Indexes public GitHub repositories into Pinecone with integrated embeddings.",
+)
+
+
+class IndexRequest(BaseModel):
+    """Request body for indexing a public GitHub repository."""
+
+    repo_url: str
+
+
+class IndexResponse(BaseModel):
+    """Summary returned after indexing a repository."""
+
+    repo: str
+    namespace: str
+    files_indexed: int
+    chunks_upserted: int
+    skipped: dict[str, int]
+
+
+def get_indexer(settings: Settings = Depends(get_settings)) -> PineconeIndexer:
+    """Dependency provider for PineconeIndexer (overridable in tests)."""
+    return PineconeIndexer(settings=settings)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    """Liveness check."""
+    return {"status": "ok"}
+
+
+@app.post("/index", response_model=IndexResponse)
+def index_repository(
+    payload: IndexRequest,
+    settings: Settings = Depends(get_settings),
+    indexer: PineconeIndexer = Depends(get_indexer),
+) -> IndexResponse:
+    """Validate, shallow-clone, filter, chunk, and upsert a public GitHub repo."""
+    try:
+        parsed = parse_github_repo_url(payload.repo_url)
+    except InvalidGitHubURLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    try:
+        with safe_temp_dir() as tmp_dir:
+            clone_dir = tmp_dir / "repo"
+            shallow_clone_repo(
+                parsed.clone_url,
+                clone_dir,
+                timeout_seconds=settings.git_clone_timeout_seconds,
+            )
+            files, stats = load_repo_files(
+                clone_dir,
+                max_file_size_bytes=settings.max_file_size_bytes,
+                max_repo_size_bytes=settings.max_repo_size_bytes,
+            )
+    except RepoCloneError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except RepoTooLargeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+
+    chunks = chunk_files(
+        files,
+        chunk_size=settings.chunk_size_lines,
+        overlap=settings.chunk_overlap_lines,
+    )
+
+    try:
+        upserted = indexer.replace_namespace(parsed.namespace, chunks)
+    except PineconeConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+
+    return IndexResponse(
+        repo=f"{parsed.owner}/{parsed.repo}",
+        namespace=parsed.namespace,
+        files_indexed=stats.files_read,
+        chunks_upserted=upserted,
+        skipped={
+            "symlinks": stats.skipped_symlinks,
+            "too_large": stats.skipped_too_large,
+            "secrets": stats.skipped_secrets,
+            "lock_files": stats.skipped_lock_files,
+            "binary_or_non_utf8": stats.skipped_binary_or_non_utf8,
+            "empty": stats.skipped_empty,
+        },
+    )

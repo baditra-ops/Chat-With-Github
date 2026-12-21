@@ -1,0 +1,38 @@
+"""Application configuration loaded from environment variables and .env."""
+
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed settings for the indexing service."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    pinecone_api_key: str = ""
+    pinecone_index_name: str = "chat-with-github"
+    pinecone_index_host: str = ""
+    pinecone_cloud: str = "aws"
+    pinecone_region: str = "us-east-1"
+    pinecone_embed_model: str = "llama-text-embed-v2"
+
+    # Stored in .env for the upcoming chat/LLM phase
+    openrouter_api_key: str = ""
+
+    # Safety & chunking limits
+    max_file_size_bytes: int = 500 * 1024  # 500 KB
+    max_repo_size_bytes: int = 100 * 1024 * 1024  # 100 MB
+    chunk_size_lines: int = 60
+    chunk_overlap_lines: int = 10
+    pinecone_batch_size: int = 96  # Pinecone max records per batch for integrated embeddings
+    git_clone_timeout_seconds: int = 120
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()
