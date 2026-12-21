@@ -16,11 +16,12 @@ class _FakeNotFoundError(Exception):
     status = 404
 
 
-class _FakeIndex:
+class _FakeDocumentsResource:
     def __init__(self, raise_404_on_delete: bool = False) -> None:
         self.raise_404_on_delete = raise_404_on_delete
         self.deleted_namespaces: list[str] = []
         self.upsert_calls: list[tuple[str, list[dict]]] = []
+        self.last_search_kwargs: dict = {}
 
     def delete(self, delete_all: bool, namespace: str) -> None:
         assert delete_all is True
@@ -28,26 +29,27 @@ class _FakeIndex:
             raise _FakeNotFoundError("Namespace not found")
         self.deleted_namespaces.append(namespace)
 
-    def upsert_records(self, namespace: str, records: list[dict]) -> None:
-        self.upsert_calls.append((namespace, records))
+    def upsert(self, namespace: str, documents: list[dict]) -> None:
+        self.upsert_calls.append((namespace, documents))
 
     def search(self, **kwargs):
         self.last_search_kwargs = kwargs
         return SimpleNamespace(
-            result=SimpleNamespace(
-                hits=[
-                    SimpleNamespace(
-                        _score=0.92,
-                        fields={
-                            "chunk_text": "def hello(): pass",
-                            "file_path": "app/main.py",
-                            "start_line": 1,
-                            "end_line": 5,
-                        },
-                    )
-                ]
-            )
+            matches=[
+                SimpleNamespace(
+                    score=0.92,
+                    chunk_text="def hello(): pass",
+                    file_path="app/main.py",
+                    start_line=1,
+                    end_line=5,
+                )
+            ]
         )
+
+
+class _FakeIndex:
+    def __init__(self, raise_404_on_delete: bool = False) -> None:
+        self.documents = _FakeDocumentsResource(raise_404_on_delete=raise_404_on_delete)
 
 
 class _FakePineconeClient:
@@ -80,9 +82,9 @@ def test_replace_namespace_batches_at_96_and_clears_old_data() -> None:
     total = indexer.replace_namespace("owner/repo", chunks)
 
     assert total == 200
-    assert fake_index.deleted_namespaces == ["owner/repo"]
-    assert [len(batch) for _, batch in fake_index.upsert_calls] == [96, 96, 8]
-    first_record = fake_index.upsert_calls[0][1][0]
+    assert fake_index.documents.deleted_namespaces == ["owner/repo"]
+    assert [len(batch) for _, batch in fake_index.documents.upsert_calls] == [96, 96, 8]
+    first_record = fake_index.documents.upsert_calls[0][1][0]
     assert first_record["file_path"] == "f0.py"
     assert first_record["start_line"] == 1
     assert first_record["end_line"] == 10
@@ -111,9 +113,10 @@ def test_search_namespace_returns_retrieved_chunks() -> None:
 
     results = indexer.search_namespace("owner/repo", "how does hello work?", top_k=6)
 
-    assert fake_index.last_search_kwargs["namespace"] == "owner/repo"
-    assert fake_index.last_search_kwargs["top_k"] == 6
-    assert fake_index.last_search_kwargs["inputs"] == {"text": "how does hello work?"}
+    assert fake_index.documents.last_search_kwargs["namespace"] == "owner/repo"
+    assert fake_index.documents.last_search_kwargs["top_k"] == 6
+    assert fake_index.documents.last_search_kwargs["score_by"][0].field == "chunk_text"
+    assert fake_index.documents.last_search_kwargs["score_by"][0].query == "how does hello work?"
     assert results == [
         RetrievedChunk(
             file_path="app/main.py",

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from pinecone import Pinecone
+from pinecone.models.documents.score_by import EmbedQuery
 
 from app.chunker import CodeChunk
 from app.config import Settings
@@ -125,12 +126,12 @@ class PineconeIndexer:
         return pc.Index(index_name)
 
     def replace_namespace(self, namespace: str, chunks: list[CodeChunk]) -> int:
-        """Delete any existing vectors in `namespace`, then upsert `chunks` in batches."""
+        """Delete any existing documents in `namespace`, then upsert `chunks` in batches."""
         pc = self._get_client()
         index = self._ensure_index(pc)
 
         try:
-            index.delete(delete_all=True, namespace=namespace)
+            index.documents.delete(namespace=namespace, delete_all=True)
         except NotFoundException:
             # First time indexing this repo; namespace does not exist yet.
             pass
@@ -145,7 +146,7 @@ class PineconeIndexer:
         batches = _iter_batches(records, max_records=self._settings.pinecone_batch_size)
 
         for batch in batches:
-            index.upsert_records(namespace=namespace, records=batch)
+            index.documents.upsert(namespace=namespace, documents=batch)
 
         return len(records)
 
@@ -169,11 +170,11 @@ class PineconeIndexer:
             index = pc.Index(index_name)
 
         try:
-            response = index.search(
+            response = index.documents.search(
                 namespace=namespace,
+                score_by=[EmbedQuery(field="chunk_text", query=query_text)],
                 top_k=top_k,
-                inputs={"text": query_text},
-                fields=["chunk_text", "file_path", "start_line", "end_line"],
+                include_fields=["chunk_text", "file_path", "start_line", "end_line"],
             )
         except NotFoundException as exc:
             raise PineconeNamespaceNotFoundError(
@@ -186,17 +187,27 @@ class PineconeIndexer:
                 ) from exc
             raise
 
-        result = response.get("result") if isinstance(response, dict) else getattr(response, "result", None)
-        hits = result.get("hits", []) if isinstance(result, dict) else getattr(result, "hits", []) or []
+        matches = (
+            response.get("matches", [])
+            if isinstance(response, dict)
+            else getattr(response, "matches", []) or []
+        )
 
         chunks: list[RetrievedChunk] = []
-        for hit in hits:
-            fields = hit.get("fields", {}) if isinstance(hit, dict) else getattr(hit, "fields", {}) or {}
-            score = hit.get("_score", hit.get("score")) if isinstance(hit, dict) else getattr(hit, "_score", getattr(hit, "score", None))
-            text = fields.get("chunk_text", "")
-            file_path = fields.get("file_path", "")
-            start_line = int(fields.get("start_line", 0))
-            end_line = int(fields.get("end_line", 0))
+        for doc in matches:
+            if isinstance(doc, dict):
+                score = doc.get("score")
+                text = doc.get("chunk_text", "")
+                file_path = doc.get("file_path", "")
+                start_line = int(doc.get("start_line", 0))
+                end_line = int(doc.get("end_line", 0))
+            else:
+                score = getattr(doc, "score", None)
+                text = getattr(doc, "chunk_text", "") or ""
+                file_path = getattr(doc, "file_path", "") or ""
+                start_line = int(getattr(doc, "start_line", 0) or 0)
+                end_line = int(getattr(doc, "end_line", 0) or 0)
+
             if file_path and text:
                 chunks.append(
                     RetrievedChunk(
