@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from pinecone import Pinecone
@@ -24,6 +25,21 @@ MAX_BATCH_PAYLOAD_BYTES = 1_800_000
 
 class PineconeConfigError(ValueError):
     """Raised when required Pinecone configuration is missing."""
+
+
+class PineconeNamespaceNotFoundError(LookupError):
+    """Raised when the target repository index or namespace does not exist."""
+
+
+@dataclass(frozen=True)
+class RetrievedChunk:
+    """A chunk returned from Pinecone similarity search."""
+
+    file_path: str
+    start_line: int
+    end_line: int
+    text: str
+    score: float | None = None
 
 
 def _make_record_id(file_path: str, start_line: int, end_line: int) -> str:
@@ -132,3 +148,64 @@ class PineconeIndexer:
             index.upsert_records(namespace=namespace, records=batch)
 
         return len(records)
+
+    def search_namespace(
+        self,
+        namespace: str,
+        query_text: str,
+        top_k: int = 6,
+    ) -> list[RetrievedChunk]:
+        """Retrieve the top-k most relevant chunks from a repository namespace."""
+        pc = self._get_client()
+
+        if self._settings.pinecone_index_host:
+            index = pc.Index(host=self._settings.pinecone_index_host)
+        else:
+            index_name = self._settings.pinecone_index_name
+            if not pc.has_index(index_name):
+                raise PineconeNamespaceNotFoundError(
+                    f"Index '{index_name}' does not exist yet. Please index a repository with POST /index first."
+                )
+            index = pc.Index(index_name)
+
+        try:
+            response = index.search(
+                namespace=namespace,
+                top_k=top_k,
+                inputs={"text": query_text},
+                fields=["chunk_text", "file_path", "start_line", "end_line"],
+            )
+        except NotFoundException as exc:
+            raise PineconeNamespaceNotFoundError(
+                f"Repository '{namespace}' has not been indexed yet. Please call POST /index first."
+            ) from exc
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                raise PineconeNamespaceNotFoundError(
+                    f"Repository '{namespace}' has not been indexed yet. Please call POST /index first."
+                ) from exc
+            raise
+
+        result = response.get("result") if isinstance(response, dict) else getattr(response, "result", None)
+        hits = result.get("hits", []) if isinstance(result, dict) else getattr(result, "hits", []) or []
+
+        chunks: list[RetrievedChunk] = []
+        for hit in hits:
+            fields = hit.get("fields", {}) if isinstance(hit, dict) else getattr(hit, "fields", {}) or {}
+            score = hit.get("_score", hit.get("score")) if isinstance(hit, dict) else getattr(hit, "_score", getattr(hit, "score", None))
+            text = fields.get("chunk_text", "")
+            file_path = fields.get("file_path", "")
+            start_line = int(fields.get("start_line", 0))
+            end_line = int(fields.get("end_line", 0))
+            if file_path and text:
+                chunks.append(
+                    RetrievedChunk(
+                        file_path=file_path,
+                        start_line=start_line,
+                        end_line=end_line,
+                        text=text,
+                        score=float(score) if score is not None else None,
+                    )
+                )
+
+        return chunks

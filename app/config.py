@@ -20,8 +20,12 @@ class Settings(BaseSettings):
     pinecone_region: str = "us-east-1"
     pinecone_embed_model: str = "llama-text-embed-v2"
 
-    # Stored in .env for the upcoming chat/LLM phase
+    # OpenRouter configuration for POST /ask
     openrouter_api_key: str = ""
+    openrouter_model: str = "openai/gpt-4o-mini"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_timeout_seconds: int = 60
+    ask_top_k: int = 6
 
     # Safety & chunking limits
     max_file_size_bytes: int = 500 * 1024  # 500 KB

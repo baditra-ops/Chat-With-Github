@@ -1,8 +1,15 @@
 """Tests for Pinecone integrated-embedding batching and namespace replacement."""
 
+from types import SimpleNamespace
+import pytest
+
 from app.chunker import CodeChunk
 from app.config import Settings
-from app.pinecone_client import PineconeIndexer
+from app.pinecone_client import (
+    PineconeIndexer,
+    PineconeNamespaceNotFoundError,
+    RetrievedChunk,
+)
 
 
 class _FakeNotFoundError(Exception):
@@ -23,6 +30,24 @@ class _FakeIndex:
 
     def upsert_records(self, namespace: str, records: list[dict]) -> None:
         self.upsert_calls.append((namespace, records))
+
+    def search(self, **kwargs):
+        self.last_search_kwargs = kwargs
+        return SimpleNamespace(
+            result=SimpleNamespace(
+                hits=[
+                    SimpleNamespace(
+                        _score=0.92,
+                        fields={
+                            "chunk_text": "def hello(): pass",
+                            "file_path": "app/main.py",
+                            "start_line": 1,
+                            "end_line": 5,
+                        },
+                    )
+                ]
+            )
+        )
 
 
 class _FakePineconeClient:
@@ -76,3 +101,35 @@ def test_replace_namespace_ignores_404_on_first_index() -> None:
     assert total == 1
     assert len(fake_pc.created_indexes) == 1
     assert fake_pc.created_indexes[0]["embed"]["field_map"] == {"text": "chunk_text"}
+
+
+def test_search_namespace_returns_retrieved_chunks() -> None:
+    fake_index = _FakeIndex()
+    fake_pc = _FakePineconeClient(fake_index, has_index_result=True)
+    settings = Settings(pinecone_api_key="test-key", pinecone_index_name="my-idx")
+    indexer = PineconeIndexer(settings=settings, client=fake_pc)
+
+    results = indexer.search_namespace("owner/repo", "how does hello work?", top_k=6)
+
+    assert fake_index.last_search_kwargs["namespace"] == "owner/repo"
+    assert fake_index.last_search_kwargs["top_k"] == 6
+    assert fake_index.last_search_kwargs["inputs"] == {"text": "how does hello work?"}
+    assert results == [
+        RetrievedChunk(
+            file_path="app/main.py",
+            start_line=1,
+            end_line=5,
+            text="def hello(): pass",
+            score=0.92,
+        )
+    ]
+
+
+def test_search_namespace_raises_when_index_missing() -> None:
+    fake_index = _FakeIndex()
+    fake_pc = _FakePineconeClient(fake_index, has_index_result=False)
+    settings = Settings(pinecone_api_key="test-key", pinecone_index_name="missing-idx")
+    indexer = PineconeIndexer(settings=settings, client=fake_pc)
+
+    with pytest.raises(PineconeNamespaceNotFoundError, match="does not exist yet"):
+        indexer.search_namespace("owner/repo", "question")

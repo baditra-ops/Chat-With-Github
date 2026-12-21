@@ -1,0 +1,57 @@
+{
+  "name": "chat-with-github-repo",
+  "displayName": "Chat with GitHub Repo",
+  "description": "Index the open GitHub repository and ask grounded questions via the FastAPI backend.",
+  "version": "0.1.0",
+  "publisher": "local-dev",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:chatWithGithub.sidebarView"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "chatWithGithubContainer",
+          "title": "Chat with GitHub",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "chatWithGithubContainer": [
+        {
+          "type": "webview",
+          "id": "chatWithGithub.sidebarView",
+          "name": "Repo Chat"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Chat with GitHub Repo",
+      "properties": {
+        "chatWithGithub.backendUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8000",
+          "description": "Base URL of the FastAPI indexing and Q&A backend."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test out/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.7.2"
+  }
+}

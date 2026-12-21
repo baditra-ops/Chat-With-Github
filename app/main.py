@@ -7,7 +7,12 @@ from pydantic import BaseModel
 
 from app.chunker import chunk_files
 from app.config import Settings, get_settings
-from app.pinecone_client import PineconeConfigError, PineconeIndexer
+from app.openrouter_client import OpenRouterClient, OpenRouterConfigError, OpenRouterError
+from app.pinecone_client import (
+    PineconeConfigError,
+    PineconeIndexer,
+    PineconeNamespaceNotFoundError,
+)
 from app.repo_loader import (
     RepoCloneError,
     RepoTooLargeError,
@@ -40,9 +45,41 @@ class IndexResponse(BaseModel):
     skipped: dict[str, int]
 
 
+class AskRequest(BaseModel):
+    """Request body for asking a question about an indexed repository."""
+
+    repo_url: str
+    question: str
+
+
+class SourceChunk(BaseModel):
+    """A retrieved repository chunk cited as a source."""
+
+    file_path: str
+    start_line: int
+    end_line: int
+    score: float | None = None
+    text: str
+
+
+class AskResponse(BaseModel):
+    """Grounded answer and cited source chunks returned by POST /ask."""
+
+    repo: str
+    namespace: str
+    question: str
+    answer: str
+    sources: list[SourceChunk]
+
+
 def get_indexer(settings: Settings = Depends(get_settings)) -> PineconeIndexer:
     """Dependency provider for PineconeIndexer (overridable in tests)."""
     return PineconeIndexer(settings=settings)
+
+
+def get_llm_client(settings: Settings = Depends(get_settings)) -> OpenRouterClient:
+    """Dependency provider for OpenRouterClient (overridable in tests)."""
+    return OpenRouterClient(settings=settings)
 
 
 @app.get("/health")
@@ -117,4 +154,84 @@ def index_repository(
             "binary_or_non_utf8": stats.skipped_binary_or_non_utf8,
             "empty": stats.skipped_empty,
         },
+    )
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask_repository(
+    payload: AskRequest,
+    settings: Settings = Depends(get_settings),
+    indexer: PineconeIndexer = Depends(get_indexer),
+    llm_client: OpenRouterClient = Depends(get_llm_client),
+) -> AskResponse:
+    """Retrieve the top 6 chunks for a repo and answer grounded in those chunks only."""
+    try:
+        parsed = parse_github_repo_url(payload.repo_url)
+    except InvalidGitHubURLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Question cannot be empty.",
+        )
+
+    try:
+        chunks = indexer.search_namespace(
+            namespace=parsed.namespace,
+            query_text=question,
+            top_k=settings.ask_top_k,
+        )
+    except PineconeConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+    except PineconeNamespaceNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    if not chunks:
+        return AskResponse(
+            repo=f"{parsed.owner}/{parsed.repo}",
+            namespace=parsed.namespace,
+            question=question,
+            answer="I could not find the answer in the indexed repository chunks.",
+            sources=[],
+        )
+
+    try:
+        answer = llm_client.answer_question(question=question, chunks=chunks)
+    except OpenRouterConfigError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        ) from exc
+    except OpenRouterError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    return AskResponse(
+        repo=f"{parsed.owner}/{parsed.repo}",
+        namespace=parsed.namespace,
+        question=question,
+        answer=answer,
+        sources=[
+            SourceChunk(
+                file_path=c.file_path,
+                start_line=c.start_line,
+                end_line=c.end_line,
+                score=c.score,
+                text=c.text,
+            )
+            for c in chunks
+        ],
     )
