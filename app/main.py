@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from pydantic import BaseModel
 
 from app.chunker import chunk_files
@@ -13,6 +13,7 @@ from app.pinecone_client import (
     PineconeIndexer,
     PineconeNamespaceNotFoundError,
 )
+from app.rate_limit import SlidingWindowRateLimiter
 from app.repo_loader import (
     RepoCloneError,
     RepoTooLargeError,
@@ -72,6 +73,38 @@ class AskResponse(BaseModel):
     sources: list[SourceChunk]
 
 
+_rate_limiter = SlidingWindowRateLimiter(window_seconds=3600)
+
+
+def get_rate_limiter() -> SlidingWindowRateLimiter:
+    """Dependency provider for the rate limiter (overridable in tests)."""
+    return _rate_limiter
+
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _enforce_rate_limit(
+    request: Request,
+    limiter: SlidingWindowRateLimiter,
+    bucket: str,
+    limit: int,
+) -> None:
+    allowed, retry_after = limiter.check_and_record(bucket, _get_client_ip(request), limit)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Rate limit exceeded for /{bucket}. Please try again in {retry_after}s.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
 def get_indexer(settings: Settings = Depends(get_settings)) -> PineconeIndexer:
     """Dependency provider for PineconeIndexer (overridable in tests)."""
     return PineconeIndexer(settings=settings)
@@ -91,10 +124,13 @@ def health() -> dict[str, str]:
 @app.post("/index", response_model=IndexResponse)
 def index_repository(
     payload: IndexRequest,
+    request: Request,
     settings: Settings = Depends(get_settings),
     indexer: PineconeIndexer = Depends(get_indexer),
+    limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
 ) -> IndexResponse:
     """Validate, shallow-clone, filter, chunk, and upsert a public GitHub repo."""
+    _enforce_rate_limit(request, limiter, "index", settings.rate_limit_index_per_hour)
     try:
         parsed = parse_github_repo_url(payload.repo_url)
     except InvalidGitHubURLError as exc:
@@ -160,11 +196,14 @@ def index_repository(
 @app.post("/ask", response_model=AskResponse)
 def ask_repository(
     payload: AskRequest,
+    request: Request,
     settings: Settings = Depends(get_settings),
     indexer: PineconeIndexer = Depends(get_indexer),
     llm_client: OpenRouterClient = Depends(get_llm_client),
+    limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
 ) -> AskResponse:
     """Retrieve the top 6 chunks for a repo and answer grounded in those chunks only."""
+    _enforce_rate_limit(request, limiter, "ask", settings.rate_limit_ask_per_hour)
     try:
         parsed = parse_github_repo_url(payload.repo_url)
     except InvalidGitHubURLError as exc:

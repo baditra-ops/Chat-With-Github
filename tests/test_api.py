@@ -1,9 +1,18 @@
 """API tests for POST /index and GET /health."""
 
 from pathlib import Path
+import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app, get_indexer, get_llm_client
+from app.config import Settings, get_settings
+from app.main import _rate_limiter, app, get_indexer, get_llm_client
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter():
+    _rate_limiter.clear()
+    yield
+    _rate_limiter.clear()
 from app.openrouter_client import OpenRouterError
 from app.pinecone_client import PineconeNamespaceNotFoundError, RetrievedChunk
 from app.repo_loader import RepoCloneError
@@ -260,5 +269,24 @@ def test_ask_skips_llm_when_all_chunks_below_min_score() -> None:
         assert "could not find the answer" in body["answer"].lower()
         assert body["sources"] == []
         assert fake_llm.calls == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_rate_limit_blocks_excess_ask_requests() -> None:
+    chunks = [RetrievedChunk(file_path="a.py", start_line=1, end_line=2, text="x = 1", score=0.9)]
+    app.dependency_overrides[get_settings] = lambda: Settings(rate_limit_ask_per_hour=2)
+    app.dependency_overrides[get_indexer] = lambda: _StubIndexer(search_results=chunks)
+    app.dependency_overrides[get_llm_client] = lambda: _FakeLLMClient("ok")
+
+    try:
+        client = TestClient(app)
+        payload = {"repo_url": "https://github.com/octocat/hello-world", "question": "What is x?"}
+        assert client.post("/ask", json=payload).status_code == 200
+        assert client.post("/ask", json=payload).status_code == 200
+        third = client.post("/ask", json=payload)
+        assert third.status_code == 429
+        assert "Rate limit exceeded" in third.json()["detail"]
+        assert "Retry-After" in third.headers
     finally:
         app.dependency_overrides.clear()

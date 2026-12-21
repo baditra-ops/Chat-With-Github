@@ -3,7 +3,20 @@
   "displayName": "Chat with GitHub Repo",
   "description": "Index the open GitHub repository and ask grounded questions via the FastAPI backend.",
   "version": "0.1.0",
-  "publisher": "local-dev",
+  "publisher": "baditra-ops",
+  "license": "MIT",
+  "icon": "resources/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/baditra-ops/Chat-With-Github.git"
+  },
+  "keywords": [
+    "github",
+    "rag",
+    "chat",
+    "ai",
+    "code-search"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },

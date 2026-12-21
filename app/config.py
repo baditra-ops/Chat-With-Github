@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     ask_top_k: int = 6
     ask_min_score: float = 0.25
 
+    # Per-IP hourly rate limits (set to 0 to disable)
+    rate_limit_index_per_hour: int = 5
+    rate_limit_ask_per_hour: int = 30
+
     # Safety & chunking limits
     max_file_size_bytes: int = 500 * 1024  # 500 KB
     max_repo_size_bytes: int = 100 * 1024 * 1024  # 100 MB
